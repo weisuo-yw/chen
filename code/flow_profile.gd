@@ -3,21 +3,25 @@ extends RefCounted
 # of the full original corked canvas, shared with the uncorked frame.
 const LIQUIDS := {
 	"lemon": {
+		"density": 1.04,
 		"color_hex": "#F4E48E",
 		"pigment_weight": 0.3,
 		"alpha": 0.68
 	},
 	"gin": {
+		"density": 0.94,
 		"color_hex": "#F1F5F4",
 		"pigment_weight": 0.15,
 		"alpha": 0.38
 	},
 	"sparkling": {
+		"density": 1.00,
 		"color_hex": "#EFF6F7",
 		"pigment_weight": 0.15,
 		"alpha": 0.42
 	},
 	"lime": {
+		"density": 1.04,
 		"color_hex": "#D5E391",
 		"pigment_weight": 0.31,
 		"alpha": 0.65

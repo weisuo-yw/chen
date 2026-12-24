@@ -26,6 +26,11 @@ const MIN_IMPULSE := 13.
 const POUR_ICE_DB := -22.5
 const EMPTY_ICE := ["ice_drop_empty_01","ice_drop_empty_02"]
 const POUR_ICE := "pour_over_ice"
+const ICE_STIR := [preload("res://assets/audio/ice_stir_01.wav"),preload("res://assets/audio/ice_stir_02.wav")]
+const STIR_DB := -18.
+var stirring: AudioStreamPlayer
+var next_stir := 0
+var stir_tail := 0.
 const BANKS := 3
 const FLOW_LEVEL := -20.
 const FLOW_FADE := .04
@@ -87,6 +92,7 @@ func _ready() -> void:
 		var accent := player()
 		accent.bus = SURGE_BUS
 		strokes.append(accent)
+	stirring = player()
 	fizz = player()
 	fizz.stream = looped(samples[FIZZ])
 	fizz.volume_db = INAUDIBLE
@@ -140,7 +146,7 @@ func silence() -> void:
 		voice.stop()
 	for voice in contacts:
 		voice.stop()
-	for voice in [flow,ice_pour,fizz]:
+	for voice in [flow,ice_pour,fizz,stirring]:
 		if is_instance_valid(voice):
 			voice.stop()
 
@@ -302,6 +308,15 @@ func play_stroke(voice: AudioStreamPlayer, clip: String, db: float, pitch: float
 		voice.pitch_scale = pitch
 		voice.play()
 
+# This player is driven only by spoon travel, not by moving the glass.
+func stir_ice() -> void:
+	stir_tail = .24
+	if not stirring.playing and DisplayServer.get_name()!="headless":
+		stirring.stream = ICE_STIR[next_stir]
+		stirring.volume_db = STIR_DB
+		stirring.play()
+		next_stir = (next_stir+1)%ICE_STIR.size()
+
 func quiet_shaker() -> void:
 	fade_shake = true
 
@@ -349,6 +364,11 @@ func collision(kind: String, impulse: float, in_liquid: bool, material: String) 
 func _process(dt: float) -> void:
 	if not is_instance_valid(flow):
 		return
+	if stirring.playing:
+		stir_tail = maxf(0.,stir_tail-dt)
+		stirring.volume_db = STIR_DB+linear_to_db(maxf(.001,smoothstep(0.,.14,stir_tail)))
+		if stir_tail<=0.:
+			stirring.stop()
 	# Regrabbing a glass cannot bypass the cooldown.
 	crest_wait = maxf(0.,crest_wait-dt)
 	clink_wait = maxf(0.,clink_wait-dt)

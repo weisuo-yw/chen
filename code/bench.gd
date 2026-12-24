@@ -16,6 +16,7 @@ const WRIST_LIFT := 84.
 const RIM_INSET := 25.
 const HYSTERESIS := 15.
 const SODA_RATE := .43
+const DROP_RADIUS := {"lemon": 5.8, "lime": 6.25} # Glass pixels, independent of the dose.
 const ICE_SPEED := 420. # cup-local pixels/sec, seven pixels per 60 Hz physics step
 const BOTTLES := ["gin","lemon","sparkling"]
 
@@ -23,6 +24,8 @@ var props = preload("res://code/prop_atlas.gd").new()
 var sound = preload("res://code/sound.gd").new()
 var cup := Glass.new()
 var table := Table.new()
+var drawer := preload("res://code/oak_drawer.gd").new()
+var spoon := preload("res://code/bar_spoon.gd").new()
 var vat := Vat.new()
 var jet := Jet.new()
 
@@ -51,9 +54,16 @@ var last_hand := Vector2.ZERO
 var velocity := Vector2.ZERO
 var stroke := Vector2.ZERO
 var stroke_age := 0.
-var drop := {}
+var droplets: Array[Dictionary] = []
+# The current droplet remains available to the original bench inspector.
+var drop: Dictionary:
+	get: return {} if droplets.is_empty() else droplets.back()
 var in_flight: Array[Dictionary] = []
 var reserved := 0.
+var film_head := 0.
+var film_tail := 0.
+var film_x := 0.
+var film_id := ""
 var running_time := 0.
 
 func _ready() -> void:
@@ -64,7 +74,8 @@ func _ready() -> void:
 	props.cut("lime",preload("res://assets/art/garnishes-m4.png"),Rect2(892,483,310,273))
 	props.cut("mat",preload("res://assets/art/workbench-fixtures.png"),Rect2(535,107,460,328))
 	add_child(sound)
-	for node in [table,vat,jet,cup]:
+	spoon.bench = self
+	for node in [table,drawer,vat,jet,cup]:
 		node.bench = self
 		add_child(node)
 
@@ -89,11 +100,16 @@ func _notification(what: int) -> void:
 
 func move_hand(at: Vector2) -> void:
 	pointer = at
+	if held=="spoon":
+		spoon.sample(at)
 	if at.distance_to(origin)>6.:
 		moved = true
 
 func wrist_offset() -> Vector2:
-	# Leave room for horizontal travel under gravity. No cup-relative offsets.
+	# Over a spoon the jet falls vertically. Keep the spout's visible X
+	# throughout the wrist turn, even with an off-centre grip.
+	if spoon.side()!=0:
+		return Vector2(offset.x+table.mouth(held).x,-WRIST_LIFT)
 	return Vector2(0. if held=="lemon" else -30.,-WRIST_LIFT)
 
 func in_pour_zone(hand: Vector2, staying: bool) -> bool:
@@ -106,6 +122,8 @@ func in_pour_zone(hand: Vector2, staying: bool) -> bool:
 	var extra := HYSTERESIS if staying else 0.
 	if gap<39.-extra or gap>222.+extra:
 		return false
+	if spoon.side()!=0:
+		return spoon.catch_side(tip,not staying)!=0
 	var reach := tip.x-cup.position.x
 	if held!="lemon":
 		var velocity_out := Jet.launch(pour_visual,held,deg_to_rad(pour_visual.tiltDegrees))
@@ -117,6 +135,11 @@ func aimed() -> bool:
 	# Input is the finger / cursor, never the bottle centre or the mat.
 	var p := cup.to_local(pointer)
 	return absf(p.x)<=cup.wave.wall[0].x+9. and p.y>=-130. and p.y<=50. and cup.visible
+
+func can_squeeze() -> bool:
+	if not (aimed() or table.on_cup(pointer)):
+		return false
+	return spoon.side()==0 or spoon.catch_side(pointer,true)!=0
 
 func press() -> void:
 	if vat.vessel.visible or one_shot or squeezing:
@@ -131,8 +154,14 @@ func press() -> void:
 	if held!="":
 		return
 	var id := table.identify(pointer)
-	if id in ["","vat","spoon"]:
+	if id in ["","vat"]:
 		return
+	table.notice_left = 0.
+	if id=="drawer":
+		drawer.opened = not drawer.opened
+		return
+	if drawer.item_at(pointer)==id:
+		drawer.take(id)
 	down = true
 	origin = pointer
 	held = id
@@ -152,6 +181,8 @@ func press() -> void:
 		offset = table.centers[id]-pointer-Vector2(0,table.lifts[id])
 		grip = pointer+offset
 		sound.play("pickup_bottle",-8.,randf_range(.97,1.03))
+	elif id=="spoon":
+		spoon.begin()
 	elif id=="cup":
 		offset = cup.position-pointer
 		last_hand = pointer
@@ -180,6 +211,9 @@ func release() -> void:
 			commit()
 		if not one_shot:
 			put_back()
+	elif held=="spoon":
+		spoon.release(pointer)
+		held = ""
 	elif held=="cup":
 		sound.quiet_shaker()
 		if Vat.TARGET.has_point(pointer) and can_empty():
@@ -188,9 +222,9 @@ func release() -> void:
 				cup.add_liquid(packet.id,packet.amount,0.)
 			in_flight.clear()
 			reserved = 0.
-			if not drop.is_empty():
-				cup.add_liquid(drop.id,drop.amount,0.)
-				drop.clear()
+			for bead in droplets:
+				cup.add_liquid(bead.id,bead.amount,0.)
+			droplets.clear()
 			jet.reset_flow()
 			vat.feed(cup)
 		else:
@@ -199,23 +233,24 @@ func release() -> void:
 			var settling := maxf(velocity.length(),cup.position.distance_to(Glass.REST)*5.)
 			sound.ice_clink(false,settling*.115,cup.pieces.size())
 		held = ""
-	elif held=="ice":
-		if aimed() or table.identify(pointer)=="cup":
+	elif held in ["ice","lime"]:
+		var used := can_squeeze() if held=="lime" else ((aimed() or table.on_cup(pointer)) and cup.pieces.size()<Glass.MAX_ICE)
+		drawer.finish(held,used,drawer.accepts(pointer,held))
+		if not used:
+			held = ""
+		elif held=="ice":
 			cup.add_ice(cup.to_local(pointer))
-		held = ""
-	elif held=="lime":
-		if aimed() or table.identify(pointer)=="cup":
+			held = ""
+		else:
 			aim = pointer
 			squeezing = true
 			action_age = 0.
 			nozzle = squeeze_tip()
 			sound.play("pulp",-21.)
 			start_drop("lime",Mix.LIME)
-		else:
-			held = ""
 
 func can_empty() -> bool:
-	return cup.volume+reserved>0. or not drop.is_empty() or not cup.pieces.is_empty()
+	return cup.volume+reserved>0. or not droplets.is_empty() or not cup.pieces.is_empty()
 
 func cancel() -> void:
 	down = false
@@ -227,6 +262,10 @@ func cancel() -> void:
 	else:
 		if held=="cup":
 			sound.quiet_shaker()
+		elif held in ["ice","lime"]:
+			drawer.finish(held,false,false)
+		elif held=="spoon":
+			spoon.sweep = 0.
 		held = ""
 
 func put_back() -> void:
@@ -246,28 +285,64 @@ func commit() -> void:
 func squeeze_tip() -> Vector2:
 	var delta := aim-cup.position
 	var gap := clampf(92.-delta.y*.52,68.,151.)
-	return cup.position+Vector2(delta.x*.41,-gap)
+	if spoon.side()!=0:
+		return Vector2(aim.x,cup.position.y-gap)
+	var limit := minf(66.,cup.wave.wall_width(cup.wave.mean_height)-4.)*cup.scale.x
+	return cup.position+Vector2(clampf(delta.x,-limit,limit),-gap)
 
 func start_drop(id: String, amount: float) -> void:
-	drop = {"id":id,"amount":amount,"start":nozzle,"p":nozzle,"t":0.}
+	# Wall travel is longer than the wrist reset. A quick second squeeze
+	# must not replace an earlier drop still running down the spoon.
+	var edge := spoon.catch_side(nozzle)
+	if spoon.side()!=0 and edge==0:
+		return
+	droplets.append({"id":id,"amount":amount,"start":nozzle,"p":nozzle,"t":0.,"side":edge,"slide":0.})
 
 func step_drop(dt: float) -> void:
-	if drop.is_empty():
-		return
-	drop.t += dt
-	var fall := maxf(0.,drop.t-.07)
-	drop.p = drop.start+Vector2(0,.5*pour_visual.gravity*fall*fall)
-	var p := cup.to_local(drop.p)
-	if p.y>=cup.wave.height_at(p.x) or held=="cup":
-		cup.add_liquid(drop.id,drop.amount,p.x)
-		drop.clear()
+	for i in range(droplets.size()-1,-1,-1):
+		var bead := droplets[i]
+		bead.t += dt
+		var fall := maxf(0.,bead.t-.07)
+		# No lateral travel in air. Check the current back again at contact
+		# in case the player has lifted the spoon while the drop is falling.
+		bead.p = bead.start+Vector2(0,.5*pour_visual.gravity*fall*fall)
+		var p := cup.to_local(bead.p)
+		if bead.side!=0 and bead.side!=spoon.side():
+			bead.side = 0
+			bead.slide = 0.
+		if bead.side!=0 and held!="cup":
+			var contact := spoon.catch_point(bead.side,p.x)
+			if bead.slide<=0. and p.y<contact.y:
+				continue
+			bead.slide += dt/spoon.TRICKLE_TIME
+			if bead.slide<1.:
+				continue
+			p = spoon.runoff(bead.side,p.x,1.)
+		elif p.y<cup.wave.height_at(p.x) and held!="cup":
+			continue
+		cup.add_liquid(bead.id,bead.amount,p.x,bead.side)
+		droplets.remove_at(i)
 
 func draw_drop(canvas: Node2D) -> void:
-	if drop.is_empty():
-		return
-	var hue := Color(liquids[drop.id].color_hex)
-	var r := (6.2 if drop.id=="lemon" else 7.6)*smoothstep(0.,.055,drop.t)
-	jet.draw_bead(canvas,cup.to_local(drop.p),Vector2.DOWN*minf(180.,drop.t*1000.),r,1.,Color(hue,.83))
+	for bead in droplets:
+		var hue := Color(liquids[bead.id].color_hex)
+		var p := cup.to_local(bead.p)
+		if bead.slide>0.:
+			spoon.draw_runoff(canvas,bead.side,p.x,hue,bead.slide,maxf(0.,bead.slide*1.4-.47))
+		else:
+			var r := float(DROP_RADIUS[bead.id])*smoothstep(0.,.055,bead.t)
+			if r<=.05:
+				continue
+			# At release the pointed end hangs from the spout. Near contact
+			# the rounded end meets the receiver. Keep the flight clock intact.
+			var travel := p.y-cup.to_local(bead.start).y
+			var target := spoon.catch_point(bead.side,p.x).y if bead.side!=0 else cup.wave.height_at(p.x)
+			var pendant := 1.-smoothstep(0.,r*9.,travel)
+			var landing := 1.-smoothstep(0.,r*6.,target-p.y)
+			p.y += r*(1.55*pendant-1.12*landing)
+			spoon.draw_bead(canvas,p,hue,r)
+	if film_head>0. and spoon.side()!=0:
+		spoon.draw_runoff(canvas,spoon.side(),film_x,Color(liquids[film_id].color_hex),film_head,film_tail)
 
 func turn_bottle(hand: Vector2, active: bool, dt: float) -> void:
 	if active!=tipped:
@@ -303,6 +378,9 @@ func step_bottle(dt: float) -> void:
 	turn_bottle(hand,over_lip,dt)
 	flowing = false
 	if tilt<1. or not over_lip:
+		return
+	# Never turn a missed spoon catch into a direct pour.
+	if spoon.side()!=0 and spoon.catch_side(nozzle)==0:
 		return
 	if held=="sparkling":
 		flowing = true
@@ -345,20 +423,50 @@ func step_stream(dt: float) -> void:
 		# counts against headspace even if the player releases immediately.
 		if amount>0.:
 			var eta := jet.flight_end+float(pour_visual.swellTime)*(.55+.65*float(jet.style.surfaceTension))
-			in_flight.append({"at":running_time+eta,"amount":amount,"id":held,"first":first})
+			in_flight.append({"at":running_time+eta,"amount":amount,"id":held,"first":first,
+				"pass":jet.batch,"x":jet.point.x,"flow_id":jet.flow_id,"touched":false})
 			reserved += amount
 	if one_shot and tilt>=1.:
 		action_age += dt
 		if action_age>=(SHOT_TIME if held=="gin" else .07):
 			finish_dose()
 	var soda_arrived := false
-	while not in_flight.is_empty() and in_flight[0].at<=running_time:
-		var packet: Dictionary = in_flight.pop_front()
+	film_head = 0.
+	film_tail = 1.
+	# A direct stream can arrive ahead of a previous guided packet. Keep
+	# each packet's original contact X and the density of its pour.
+	var i := 0
+	while i<in_flight.size():
+		var packet := in_flight[i]
+		var age: float = running_time-packet.at
+		if age<0.:
+			i += 1
+			continue
+		# The visible vertical column follows the hand. Decide at its actual
+		# contact, then leave the wet film on the spoon as the hand moves away.
+		if not packet.touched:
+			if jet.vertical and jet.flow_id==packet.flow_id and jet.moving:
+				packet["pass"] = jet.batch
+				packet.x = jet.point.x
+			packet.touched = true
+		var pour_pass: Dictionary = packet["pass"]
+		var side: int = pour_pass.side if pour_pass.side==spoon.side() else 0
+		if not pour_pass.has("route"):
+			pour_pass.route = cup.mix.route_for(liquids[packet.id],side)
+		if side!=0 and age<spoon.TRICKLE_TIME:
+			film_head = maxf(film_head,(age+dt)/spoon.TRICKLE_TIME)
+			film_tail = minf(film_tail,age/spoon.TRICKLE_TIME)
+			film_x = packet.x
+			film_id = packet.id
+			i += 1
+			continue
+		in_flight.remove_at(i)
 		if not cup.pieces.is_empty():
 			sound.pour_on_ice(packet.first)
 			if packet.first:
 				sound.ice_clink(false,36.,cup.pieces.size())
-		cup.add_liquid(packet.id,packet.amount,jet.point.x)
+		var x: float = spoon.runoff(side,packet.x,1.).x if side!=0 else packet.x
+		cup.add_liquid(packet.id,packet.amount,x,side,pour_pass.route if side!=0 else Mix.Route.DIRECT)
 		soda_arrived = soda_arrived or packet.id=="sparkling"
 		reserved = maxf(0.,reserved-float(packet.amount))
 	sound.soda_surface(soda_arrived,cup.mix.amounts.get("sparkling",0.)>0.,dt)
@@ -413,11 +521,13 @@ func _process(delta: float) -> void:
 	step_stream(dt)
 	step_drop(dt)
 	var previous_x := cup.position.x
+	spoon.advance(dt)
 	cup.advance(dt,move_cup(dt))
 	if held=="cup" and cup.volume>0.:
 		var cup_speed := absf(cup.position.x-previous_x)/maxf(.001,dt)
 		sound.track_motion(cup.wave.lateral_speed(),cup_speed,cup.volume,dt)
 	vat.step(dt,held=="cup" and Vat.TARGET.has_point(pointer) and can_empty())
+	drawer.advance(dt)
 	table.update_view(dt)
 
 # Give the audio mixer a few buffers to retire playing WAVs before teardown.

@@ -2,6 +2,7 @@ shader_type canvas_item;
 render_mode unshaded;
 #include "res://code/cup_cavity.gdshaderinc"
 
+uniform bool spoon_in_glass = false;
 varying vec2 pane;
 
 void vertex() {
@@ -33,5 +34,12 @@ void fragment() {
 	glint *= smoothstep(.51,.79,abs(x)/radius);
 	float coating = max(max(border,foot),max(rim,etched));
 	float reflection = mix(.062,.91,max(coating,glint));
+	if (spoon_in_glass) {
+		// The painted rim projects as an ellipse. Its rear arc is already
+		// on the back wall. Only the near arc may cross the brass handle.
+		float arc = sqrt(max(0.,1.-x*x/(91.*91.)));
+		float inner_lip = 11.+14.*arc;
+		reflection *= smoothstep(inner_lip-3.,inner_lip+.5,pane.y);
+	}
 	COLOR = vec4(glass.rgb,glass.a*reflection);
 }

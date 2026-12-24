@@ -36,6 +36,10 @@ var impact := 0.0
 var bubble_budget := 0.0
 var spray_budget := 0.0
 var flight_end := 0.0
+var guided := 0
+var vertical := false
+var batch := {}
+var flow_id := 0
 var front := 0.0
 var rear := 0.0
 var moving := false
@@ -76,6 +80,9 @@ static func flight(dy: float, vy: float, g: float) -> float:
 func reset_flow() -> void:
 	hide()
 	unit = null
+	guided = 0
+	vertical = false
+	batch = {}
 	drink = ""
 	running = false
 	moving = false
@@ -90,6 +97,7 @@ func reset_flow() -> void:
 
 func start_flow(id: String, receiver) -> void:
 	reset_flow()
+	flow_id += 1
 	unit = receiver
 	next_splash = 0.
 	crest_age = 1.0
@@ -128,6 +136,8 @@ func release_flow() -> void:
 	running = false
 	released = 0.0
 	# The last bead clings to the wetted lip, then peels off separately.
+	if guided!=0:
+		return
 	var count := 1 if style.viscosity > .6 or reduced_motion else 2
 	for i in count:
 		var delay := float(cfg.tailDelay)*(1.0+.55*float(style.surfaceTension))*(1.0+i)
@@ -135,6 +145,8 @@ func release_flow() -> void:
 
 func stream_point(t: float) -> Vector2:
 	var p := nozzle + velocity*t + Vector2(0.0,.5*gravity*t*t)
+	if vertical:
+		return p
 	var tension: float = style.surfaceTension
 	var wet := 1.0-exp(-t/float(cfg.wetting))
 	p.y += wet*tension*1.4
@@ -158,6 +170,13 @@ func update_display(dt: float) -> void:
 			inertia = Vector2.ZERO
 		nozzle = source
 		velocity = launch(cfg,id,angle)
+		vertical = bench.spoon.side()!=0
+		var edge: int = bench.spoon.catch_side(nozzle)
+		if guided!=edge or batch.is_empty():
+			batch = {"side":edge}
+		guided = edge
+		if vertical:
+			velocity.x = 0.
 		pressure = smoothstep(cfg.startDegrees-3.0,115.0,rad_to_deg(angle))
 		radius = float(style.radius)*lerpf(.54,1.04,sqrt(pressure))
 	elif running:
@@ -180,13 +199,19 @@ func update_display(dt: float) -> void:
 		var local := (stream_point(flight_end)-home)/axes
 		height = minf(wave.height_at(local.x),wave.wall.back().y)
 		flight_end = maxf(.001,flight_end+(height-local.y)*axes.y/maxf(20.0,velocity.y+gravity*flight_end))
+	if guided!=0 and guided==bench.spoon.side():
+		var contact: Vector2 = bench.spoon.catch_point(guided,(nozzle.x-home.x)/axes.x)
+		height = contact.y
+		flight_end = flight(home.y+height*axes.y-nozzle.y,velocity.y,gravity)
+	else:
+		guided = 0
 	point = (stream_point(flight_end)-home)/axes
 	point.y = height
 	var swell := float(cfg.swellTime)*(.55+.65*float(style.surfaceTension))
 	front = minf(flight_end,maxf(0.0,elapsed-swell))
 	rear = minf(flight_end,released)
 	moving = front-rear>.001
-	var touching: bool = moving and front>=flight_end and unit.volume>0
+	var touching: bool = guided==0 and moving and front>=flight_end and unit.volume>0
 	impact = move_toward(impact,pressure if touching else 0.0,dt*(15.0 if touching else 4.6))
 	ripple += dt*float(style.rippleHz)
 	crest_age += dt
@@ -427,7 +452,7 @@ func draw_fx(canvas: Node2D, receiver) -> void:
 			draw_bead(canvas,p,d.v,size,fade)
 		else:
 			draw_bead(canvas,p,d.v*.34,size,1.0-smoothstep(.65,1.0,d.age/d.life))
-	if impact<=.015 or unit.volume==0:
+	if guided!=0 or impact<=.015 or unit.volume==0:
 		return
 	var glint := hue.lerp(Color("#fffbef"),.82)
 	var reach := maxf(0.0,float(unit.wave.wall_width(point.y))-absf(point.x-unit.wave.cavity_offset)-2)

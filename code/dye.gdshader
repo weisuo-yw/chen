@@ -14,11 +14,18 @@ uniform int count = 0;
 uniform float foam = 0.0;
 uniform float fill_height = 0.0;
 uniform float base_height = 162.0;
-uniform vec4 layer_color : source_color;
-uniform int layer_mode = 0;
-uniform float layer_feather = 0.22;
-uniform float layer_part = 0.2;
-uniform float layer_alpha = 1.;
+// The same 24 pairs of heights used for spoon-tip contact in glass.gd.
+uniform vec2 interfaces[24];
+// Fraction, pouring side, age and accumulated deep stirring.
+uniform vec4 upper;
+uniform vec4 lower;
+uniform vec2 layer_juice;
+uniform vec4 upper_ink : source_color;
+uniform vec4 lower_ink : source_color;
+// Side, time, wetness and Mix.Route for the transient wall trail only.
+uniform vec4 ribbon;
+uniform vec4 zest : source_color;
+uniform vec3 spoon_motion = vec3(0.,0.,1.);
 uniform float reveal = 1.;
 varying vec2 inside;
 
@@ -103,6 +110,58 @@ float plume(vec2 p, vec4 spot) {
 	return (.6*(1.-exp(-amount*2.65)))*envelope*spot.w*smoothstep(-.8,3.,p.y);
 }
 
+vec2 interface_at(float x) {
+	float pos = clamp(.5+.5*x/half_span,0.,1.)*float(interfaces.length()-1);
+	int i = min(int(pos),interfaces.length()-2);
+	return mix(interfaces[i],interfaces[i+1],pos-float(i));
+}
+
+// A wet wash widens as the pigments exchange. Paper fibres modulate the
+// shoulders without shifting the centre the spoon must cross.
+float layer_mask(vec4 band, float distance_px, float height, float across, float delay, float fibre) {
+	float width = clamp(.205+.038*band.w+.042*fibre,.15,.25);
+	float d = distance_px/max(1.,.5*height*width);
+	float wash_edge = 1.-smoothstep(-1.,1.,d);
+	float spread = smoothstep(.0,.36,band.z-delay-.36*across);
+	return wash_edge*spread*smoothstep(0.,.046,band.x);
+}
+
+// Apply the glass and pigment response to each pool *before* interpolation.
+// Running the clear/amber thresholds on a gradient creates false colour lines.
+vec3 transmission(vec4 paint, float citrus, vec3 refraction) {
+	vec3 c = paint.rgb;
+	float clear = 1.-smoothstep(.43,.62,paint.a);
+	float bright = max(c.r,max(c.g,c.b));
+	float pale = smoothstep(.62,.96,bright);
+	float strength = bright-min(c.r,min(c.g,c.b));
+	vec3 water = mix(vec3(.35,.667,.71),vec3(.92,.75,.44),smoothstep(.008,.085,c.r-c.b));
+	water = mix(water,vec3(.985,.951,.595),citrus);
+	c = mix(c,vec3(bright)-(vec3(bright)-c)*(1.095+.38*pale),.79);
+	c = mix(c,water,clear*.95*(1.-smoothstep(.09,.33,strength)));
+	return c+clear*refraction;
+}
+
+// The above-water mesh ends here. Under the surface a heavy stream curls
+// down the wall, a light one spreads laterally and a neutral one diffuses.
+float wall_film(float y, float radius) {
+	float t = min(1.3,ribbon.y);
+	float along = max(0.,inside.y-y);
+	float inward = radius-ribbon.x*(inside.x-cx);
+	float curl = fbm(vec2(inward*.068,along*.049-t*1.6));
+	float reach = 6.+25.*(1.-exp(-t*3.));
+	float depth = 11.+t*62.;
+	if (ribbon.w==2.) {
+		depth = 12.+t*280.;
+		reach = 6.+.15*along;
+	} else if (ribbon.w==1.) {
+		depth = 7.+t*9.;
+		reach = 9.+t*128.;
+	}
+	float front = 1.-smoothstep(depth*.65,depth+6.,along+curl*6.);
+	float fold = (inward-3.+curl*reach*.56)/reach;
+	return ribbon.z*front*exp(-fold*fold*1.9)*(.52+.36*curl);
+}
+
 void fragment() {
 	// One signed distance field for coverage, both arcs, ink and glints.
 	// The geometry itself is the inset cavity, in the same rotating frame.
@@ -111,33 +170,42 @@ void fragment() {
 	float back = inside.y - (y-arch);
 	float front = inside.y - (y+arch);
 	if (back < 0.) discard;
-	float density = tint.a;
 	float sheen = 0.;
-	vec3 color = tint.rgb;
-	float depth = clamp((inside.y - fill_height) / max(1.0, base_height-fill_height), 0.0, 1.0);
-	if (layer_mode != 0) {
-		float location = layer_mode == 1 ? depth : 1.0-depth;
-		location += sin(inside.x*0.045)*0.025;
-		float spread = layer_feather*0.5;
-		float blend = 1.0-smoothstep(layer_part-spread, layer_part+spread, location);
-		color = mix(color, layer_color.rgb, blend*0.93);
-		density = mix(density,layer_alpha,blend);
-	}
-	// Preserve the mixed hue, with stronger colour in the body and a cool
-	// transmitted tint for clear drinks. The drink, not the cup, sets the hue.
+	float depth = clamp((inside.y-fill_height)/max(1.,base_height-fill_height),0.,1.);
 	float radius = cavity_radius(inside.y);
 	float x = (inside.x-cx)/radius;
 	float edge = max(0.,radius-abs(inside.x-cx));
+	float top_mask = 0.;
+	vec4 pigment_mix = tint;
+	vec3 color = transmission(tint,juice,vec3(0.));
+	if (upper.x>0. || lower.x>0.) {
+		vec2 seam = interface_at(inside.x);
+		float column = max(1.,base_height-2.-y);
+		float fibre = fbm(inside*vec2(.043,.083));
+		top_mask = layer_mask(upper,inside.y-seam.x,column,.5-.5*upper.y*x,0.,fibre);
+		float low_mask = layer_mask(lower,seam.y-inside.y,column,.5-.5*lower.y*x,min(.48,column/280.),-fibre);
+		// Normalise only in the overlap of two very close washes.
+		float total = max(1.,top_mask+low_mask);
+		top_mask /= total;
+		low_mask /= total;
+		float base_mask = max(0.,1.-top_mask-low_mask);
+		pigment_mix = base_mask*tint+top_mask*upper_ink+low_mask*lower_ink;
+		vec3 top_dye = transmission(upper_ink,layer_juice.x,vec3(.13,.069,.035)*(1.-upper.w));
+		vec3 low_dye = transmission(lower_ink,layer_juice.y,-vec3(.067,.048,.012)*(1.-lower.w));
+		vec3 lab = base_mask*to_lab(color)+top_mask*to_lab(top_dye)+low_mask*to_lab(low_dye);
+		color = from_lab(lab);
+	}
+	float density = pigment_mix.a;
 	float clear = 1.-smoothstep(.43,.62,density);
-	float bright = max(color.r,max(color.g,color.b));
+	float bright = max(pigment_mix.r,max(pigment_mix.g,pigment_mix.b));
 	float pale = smoothstep(.62,.96,bright);
-	float warmth = smoothstep(.03,.24,color.r-color.b);
-	vec3 water = mix(vec3(.35,.667,.71),vec3(.92,.75,.44),smoothstep(.008,.085,color.r-color.b));
-	// Keep the originally cool glass highlights while the dilute juice warms.
-	water = mix(water,vec3(.985,.951,.595),juice);
-	float strength = bright-min(color.r,min(color.g,color.b));
-	color = mix(color,vec3(bright)-(vec3(bright)-color)*(1.095+.38*pale),.79);
-	color = mix(color,water,clear*.95*(1.-smoothstep(.09,.33,strength)));
+	float warmth = smoothstep(.03,.24,pigment_mix.r-pigment_mix.b);
+	if (ribbon.x!=0.) {
+		vec3 stain = mix(zest.rgb,vec3(.52,.78,.82),1.-smoothstep(.03,.24,zest.r-zest.b));
+		float run = wall_film(y,radius);
+		color = mix(color,stain,run);
+		density += .08*run;
+	}
 
 	if (count>0) {
 		vec3 lab = to_lab(color);
@@ -154,7 +222,7 @@ void fragment() {
 	float bloom = wash(inside*.062)+.46*wash(inside*.211)-.73;
 	float tooth = fleck*.073+bloom*.075;
 	// Warm light through pale gold pushes the shadow towards amber.
-	float gold = pale*warmth*smoothstep(.54,.84,tint.g);
+	float gold = pale*warmth*smoothstep(.54,.84,pigment_mix.g);
 	color.gb *= vec2(1.-.17*gold,1.-.46*gold);
 	float pool = smoothstep(.04,.80,depth+.06*bloom);
 	float concave = smoothstep(.54,1.,abs(x));
@@ -194,7 +262,7 @@ void fragment() {
 		float exposed = 1.-smoothstep(.06,.35,foam);
 		float visible = rim*exposed*smoothstep(.0,1.25,arch);
 		vec3 cream = vec3(1.,.971,.906);
-		vec3 hue = surface_tint.rgb;
+		vec3 hue = mix(surface_tint.rgb,color,top_mask*(1.-upper.w));
 		float top = 1.-smoothstep(-aa*.5,aa*.5,front);
 		color = mix(color,mix(hue,cream,.18),top*.49*exposed);
 		float ink = 1.-smoothstep(.13,.25+aa*.62,abs(front));
@@ -205,5 +273,21 @@ void fragment() {
 		color = mix(color,mix(cream,hue,.19),visible*(edge_glint*light+.30*far_glint));
 		coverage += visible*(1.-coverage)*(.27*top+.31*edge_glint);
 	}
-	COLOR = vec4(clamp(color,0.,1.),coverage*wet_coverage(inside));
+	coverage *= wet_coverage(inside);
+	// Short, curved reflections share the cup's wave and fade with angular
+	// momentum. A finishing glint sweeps outwards as the streaks settle.
+	if (spoon_motion.y>.005 || spoon_motion.z<.55) {
+		float v = (inside.y-mix(surface.y,y,.35)-arch*.6)/max(4.,min(21.,.34*(base_height-surface.y)));
+		vec2 q = vec2(x,v-.22);
+		float r = length(q);
+		float angle = atan(q.y,q.x+.00001);
+		float current = 2.*(angle-spoon_motion.x)+9.*r+.26*bloom;
+		float strokes = pow(max(0.,cos(current)),6.)+.32*pow(max(0.,cos(current+2.2)),12.);
+		strokes *= 1.-smoothstep(.54,1.,r);
+		float ripple = exp(-17.*abs(r-1.7*spoon_motion.z))*(1.-smoothstep(.0,.55,spoon_motion.z));
+		float shine = smoothstep(0.,.23,r)*strokes*spoon_motion.y+.63*ripple;
+		color = mix(color,vec3(1.,.964,.776),shine*.83);
+		coverage += (1.-coverage)*shine*.7*smoothstep(.0,1.,back);
+	}
+	COLOR = vec4(clamp(color,0.,1.),coverage);
 }

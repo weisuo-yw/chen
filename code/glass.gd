@@ -5,6 +5,7 @@ const Mix = preload("res://code/mix.gd")
 const Piece = preload("res://code/piece.gd")
 const BODY := Rect2(-94,-10,188,183)
 const ICE := Vector2(32,32)
+const MAX_ICE := 8
 const REST := Vector2(645,327)
 
 var wave := Wave.new()
@@ -30,6 +31,22 @@ var foam := 0.
 var charge := 0.
 var cling := Vector2.ZERO
 var phase := 0.
+# Cup-local interface heights. Both the spoon and the paint shader interpolate
+# this same pair of curves on the 24 spring nodes.
+var interfaces := PackedVector2Array()
+const WALL_LIFE := 1.45
+const DIFFUSION := 3.4
+var blend_duration := BLOOM
+var stirred := 0.
+var spin := 0.
+var spin_phase := 0.
+var momentum := 0.
+var settling := 0
+var ribbon_side := 0
+var ribbon_age := WALL_LIFE
+var ribbon_time := 0.
+var ribbon_color := Color.TRANSPARENT
+var finish_age := 1.
 var shape := PackedVector2Array()
 var entry := PackedVector2Array()
 var layers: Array[Node2D] = []
@@ -55,6 +72,7 @@ func layer(action: Callable, mat: ShaderMaterial) -> Node2D:
 
 func _ready() -> void:
 	arc.resize(45)
+	interfaces.resize(Wave.POINTS)
 	position = REST
 	scale = Vector2.ONE*1.19
 	# Physics lives in cup-local pixels. Moving the painted glass must not move its collision space.
@@ -68,6 +86,17 @@ func _ready() -> void:
 		shape.append(Vector2(-wall[i].x,wall[i].y))
 	entry = shape.duplicate()
 	entry.append_array(PackedVector2Array([Vector2(-98,1.5),Vector2(-98,-360),Vector2(98,-360),Vector2(98,1.5)]))
+	# Wet brass is behind the drink and the front rim. The projecting handle
+	# is above the mouth and travels with the cup when it is picked up.
+	var spoon_mask := ShaderMaterial.new()
+	spoon_mask.shader = preload("res://code/cavity_fx.gdshader")
+	spoon_mask.set_shader_parameter("allow_air",true)
+	# The outside leg hooks over the far rim. Only the inside brass is
+	# clipped by the cavity and covered by the front lip.
+	var hook := layer(bench.spoon.draw_clip,null)
+	hook.show_behind_parent = true
+	hook.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+	layer(bench.spoon.draw_in_cup,spoon_mask).texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	grain.shader = preload("res://code/dye.gdshader")
 	water.polygon = shape
 	water.material = grain
@@ -82,10 +111,16 @@ func _ready() -> void:
 	head.polygon = shape
 	head.material = corona
 	add_child(head)
+	# A resting spoon touches the surface above the foam. An immersed
+	# stirring spoon is painted under the dye. Both stay behind the lip.
+	layer(bench.spoon.draw_on_surface,spoon_mask).texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	var impact := ShaderMaterial.new()
 	impact.shader = inside.shader
 	impact.set_shader_parameter("allow_air",true)
 	layer(draw_impacts,impact)
+	var trickle := ShaderMaterial.new()
+	trickle.shader = preload("res://code/spoon_flow.gdshader")
+	layer(bench.draw_drop,trickle)
 	layer(ice_layer,null)
 	tint.shader = preload("res://code/solid_tint.gdshader")
 	layer(ice_layer,tint)
@@ -93,7 +128,7 @@ func _ready() -> void:
 	layer(front,pane)
 	var n := wall.size()
 	wall.resize(16)
-	for mat: ShaderMaterial in [grain,jet,inside,impact,pane]:
+	for mat: ShaderMaterial in [grain,jet,inside,impact,pane,spoon_mask,trickle]:
 		mat.set_shader_parameter("wall_count",n)
 		mat.set_shader_parameter("wall",wall)
 		mat.set_shader_parameter("cx",0.)
@@ -120,6 +155,16 @@ func build_collision_cup() -> void:
 
 func clear() -> void:
 	mix = Mix.new()
+	stirred = 0.
+	spin = 0.
+	momentum = 0.
+	blend_duration = BLOOM
+	spin_phase = 0.
+	finish_age = 1.
+	ribbon_side = 0
+	ribbon_age = WALL_LIFE
+	if bench.spoon.side()!=0:
+		bench.spoon.dock = bench.spoon.Dock.MAT
 	wave.reset()
 	foam = 0.
 	charge = 0.
@@ -136,7 +181,7 @@ func clear() -> void:
 	update_glass()
 
 func add_ice(local: Vector2) -> void:
-	if pieces.size()>=8:
+	if pieces.size()>=MAX_ICE:
 		return
 	var cube := Piece.new()
 	cube.cup = self
@@ -185,39 +230,135 @@ func on_hit(kind: String, strength: float, spot: Vector2, cube: Piece) -> void:
 		elif kind=="glass":
 			bench.sound.collision(kind,strength,volume>0.,"ice")
 
-func add_liquid(id: String, amount: float, x: float) -> void:
+func stir(distance: float, x: float, dx: float, dt: float) -> void:
+	if not visible or distance<=0.:
+		return
+	var intensity := smoothstep(0.,520.,distance/maxf(dt,.001))
+	if not pieces.is_empty():
+		bench.sound.stir_ice()
+		for cube in pieces:
+			if cube.landed:
+				var kick := dx*minf(12.,distance*.74)
+				cube.apply_central_impulse(Vector2(kick,0)*cube.mass)
+	if volume<=0.:
+		return
+	momentum = minf(1.,momentum+distance*.016)
+	var push := minf(23.,distance*(1.2+intensity))
+	wave.disturb(clampf(x,-55.,55.),push)
+	wave.disturb(-x*.75,-push*.8)
+
+func trace_interfaces() -> void:
+	var fractions := Vector2(mix.upper.visible_part,1.-mix.lower.visible_part)
+	for i in Wave.POINTS:
+		var x := wave.point_x(i)
+		var waterline := wave.mean_height+wave.offsets[i]
+		var column := maxf(0.,Wave.BOTTOM-waterline)
+		# A small bow and two drifting waves taper to zero at the liquid
+		# surface and foot, preserving the order of even very thin layers.
+		var bow := .012-.027*(x/Wave.HALF_SPAN)*(x/Wave.HALF_SPAN)
+		var drift := .011*sin(.049*x+phase*.86)+.005*sin(.082*x-phase*1.17)
+		var depths := fractions+4.*(bow+drift)*fractions*(Vector2.ONE-fractions)
+		interfaces[i] = Vector2.ONE*waterline+depths*column
+
+func interface_at(x: float) -> Vector2:
+	var pos := clampf(.5+.5*x/Wave.HALF_SPAN,0.,1.)*(Wave.POINTS-1)
+	var index := mini(floori(pos),Wave.POINTS-2)
+	return interfaces[index].lerp(interfaces[index+1],pos-index)
+
+func mix_at(tip: Vector2, seconds: float) -> void:
+	if seconds<=0. or volume<=0. or not visible or stirred>=1.:
+		return
+	var surface_y := wave.height_at(tip.x)
+	if tip.y<=surface_y or tip.y>Wave.BOTTOM+2. or absf(tip.x)>wave.wall_width(tip.y):
+		return
+	if mix.layered():
+		var seam := interface_at(tip.x)
+		var touch_top := mix.upper.volume>0. and tip.y>=seam.x
+		var touch_bottom := mix.lower.volume>0. and tip.y>=seam.y
+		if not touch_top and not touch_bottom:
+			return
+		stirred = mix.stir(seconds,touch_top,touch_bottom)
+	else:
+		if tip.y<lerpf(surface_y,Wave.BOTTOM,.4):
+			return
+		stirred = minf(1.,stirred+seconds/Mix.MIN_STIR_SECONDS)
+	if stirred>=1.:
+		finish_age = 0.
+		bench.table.notice("已搅匀")
+	# Only deep motion disperses residual dye. Swirl inertia is visual only.
+	var work := seconds/Mix.MIN_STIR_SECONDS
+	blend_age = minf(BLOOM,blend_age+BLOOM*work)
+	ribbon_age = minf(WALL_LIFE,ribbon_age+WALL_LIFE*work)
+	for cloud in dye:
+		cloud.age += BLOOM*work
+
+func add_liquid(id: String, amount: float, x: float, side: int = 0, route: int = -1) -> void:
+	stirred = 0.
+	finish_age = 1.
 	var liquid: Dictionary = bench.liquids[id]
 	var was_empty := volume<=0.
 	var fresh: bool = not mix.amounts.has(id)
-	mix.add(id,amount,liquid)
+	if route<0:
+		route = mix.route_for(liquid,side)
+	mix.add(id,amount,liquid,route,side)
 	if was_empty:
 		display_color = mix.color
 	if id == "sparkling":
 		bubbles = 1.
 		charge = minf(1.,charge+amount*2.8)
 	var citrus := id in ["lemon","lime"]
+	if side!=0:
+		var ink := Color(liquid.color_hex)
+		if side!=ribbon_side or ribbon_age>.1 or ink!=ribbon_color or settling!=route:
+			ribbon_time = 0.
+		ribbon_side = side
+		ribbon_age = 0.
+		ribbon_color = ink
+		settling = route
+	if route==Mix.Route.DIFFUSE and blend_age>=BLOOM:
+		begin_blend(DIFFUSION)
+	elif side==0 and blend_duration!=BLOOM:
+		begin_blend(BLOOM)
 	if citrus:
 		x = clampf(x, -wave.wall_width(wave.mean_height)+3.,wave.wall_width(wave.mean_height)-3.)
 		if was_empty:
 			floor_x = x
 			floor_age = 0.
 		else:
-			start_lab = Mix.to_lab(display_color)
-			start_alpha = display_color.a
-			start_juice = juice
-			blend_age = 0.
-			wave.disturb(x,72.)
+			if side==0:
+				begin_blend(BLOOM)
+			wave.disturb(x,72. if side==0 else 23.)
 		bench.sound.drop_contact(was_empty)
 	elif fresh:
-		wave.disturb(x,85.)
-	if citrus or (fresh and not was_empty):
+		wave.disturb(x,85. if side==0 else 18.)
+	if side==0 and (citrus or (fresh and not was_empty)):
 		if dye.size()>=12:
 			dye.pop_front()
 		dye.append({"x":x,"age":0.,"dry":was_empty,"splash":citrus,"seed":randf_range(.1,21.),
 			"lab":Mix.to_lab(Color(liquid.color_hex))})
 
+func begin_blend(duration: float) -> void:
+	start_lab = Mix.to_lab(display_color)
+	start_alpha = display_color.a
+	start_juice = juice
+	blend_age = 0.
+	blend_duration = duration
+
 func advance(dt: float, acceleration: float) -> void:
 	phase += dt
+	# Hand reversals still move the ice. Only non-negative travel adds
+	# angular momentum to the single clockwise surface reflection.
+	momentum *= exp(-dt*3.45)
+	spin = lerpf(spin,momentum,1.-exp(-dt*13.))
+	spin_phase = fposmod(spin_phase+dt*spin*7.5,TAU)
+	mix.upper.advance(dt,volume)
+	mix.lower.advance(dt,volume)
+	finish_age = minf(1.,finish_age+dt)
+	if ribbon_side!=0:
+		ribbon_time += dt
+	ribbon_age = minf(WALL_LIFE,ribbon_age+dt)
+	if ribbon_age>=WALL_LIFE:
+		ribbon_side = 0
 	delay -= dt
 	floor_age = minf(SPREAD, floor_age+dt)
 	var level := mix.level()
@@ -229,14 +370,14 @@ func advance(dt: float, acceleration: float) -> void:
 		wave.step(step,level,acceleration)
 		time -= step
 	if blend_age<BLOOM:
-		blend_age = minf(BLOOM,blend_age+dt)
+		blend_age = minf(BLOOM,blend_age+dt*BLOOM/blend_duration)
 		var blend := smoothstep(.045,BLOOM,blend_age)
-		display_color = Color(Mix.from_lab(start_lab.lerp(Mix.to_lab(mix.color),blend)),
-			lerpf(start_alpha,mix.color.a,blend))
+		display_color = Color(Mix.from_lab(start_lab.lerp(Mix.to_lab(mix.bulk_color),blend)),
+			lerpf(start_alpha,mix.bulk_color.a,blend))
 	else:
-		display_color = display_color.lerp(mix.color,1.-exp(-dt*4.6))
-	var citrus: float = mix.amounts.get("lemon",0.)+mix.amounts.get("lime",0.)
-	juice = lerpf(start_juice,smoothstep(0.,.12,citrus/maxf(volume,.001)),smoothstep(.04,BLOOM,blend_age))
+		display_color = display_color.lerp(mix.bulk_color,1.-exp(-dt*(4.6+spin*12.)))
+		blend_duration = BLOOM
+	juice = lerpf(start_juice,mix.bulk_juice,smoothstep(.04,BLOOM,blend_age))
 	for i in range(dye.size()-1,-1,-1):
 		dye[i].age += dt
 		if dye[i].age>=BLOOM:
@@ -251,6 +392,7 @@ func advance(dt: float, acceleration: float) -> void:
 	update_glass()
 
 func update_glass() -> void:
+	pane.set_shader_parameter("spoon_in_glass",bench.spoon.side()!=0 or (bench.held=="spoon" and bench.spoon.immersed))
 	water.visible = volume>0.
 	head.visible = volume>0. and foam>.02
 	if water.visible:
@@ -273,6 +415,17 @@ func update_glass() -> void:
 		grain.set_shader_parameter("count",centers.size())
 		centers.resize(12)
 		colors.resize(12)
+		grain.set_shader_parameter("spoon_motion",Vector3(spin_phase,spin,finish_age))
+		grain.set_shader_parameter("upper_ink",mix.paint_layer(mix.upper))
+		grain.set_shader_parameter("lower_ink",mix.paint_layer(mix.lower))
+		if mix.layered():
+			trace_interfaces()
+			grain.set_shader_parameter("interfaces",interfaces)
+		grain.set_shader_parameter("upper",Vector4(mix.upper.visible_part,mix.upper.side,mix.upper.age,mix.upper.progress))
+		grain.set_shader_parameter("lower",Vector4(mix.lower.visible_part,mix.lower.side,mix.lower.age,mix.lower.progress))
+		grain.set_shader_parameter("layer_juice",Vector2(mix.upper.juice_strength(),mix.lower.juice_strength()))
+		grain.set_shader_parameter("ribbon",Vector4(ribbon_side,ribbon_time,1.-smoothstep(.15,WALL_LIFE,ribbon_age),settling))
+		grain.set_shader_parameter("zest",ribbon_color)
 		grain.set_shader_parameter("juice",juice)
 		grain.set_shader_parameter("centers",centers)
 		grain.set_shader_parameter("pigments",colors)
@@ -301,7 +454,10 @@ func draw_stream(canvas: Node2D) -> void:
 
 func draw_impacts(canvas: Node2D) -> void:
 	bench.jet.draw_fx(canvas,self)
-	bench.draw_drop(canvas)
+	if finish_age<.56:
+		var t := finish_age/.56
+		var size := (1.-pow(1.-t,2.))*wave.wall_width(wave.mean_height)*.91
+		bench.jet.ring(canvas,0.,size,size*.13,Color("#fff4be",.87*(1.-t)),1.55)
 	for hit in dye:
 		if hit.splash and hit.age<.42:
 			draw_contact(canvas,hit)
