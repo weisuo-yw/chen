@@ -12,6 +12,7 @@ const TIPS := {"lemon":"柠檬汁   ·   滴","gin":"杜松子酒   ·   注","s
 	"cup":"宽口杯","vat":"软泥缸   ·   清空","lime":"青柠角","ice":"方冰","spoon":"吧勺   ·   搅拌 / 挂壁",
 	"drawer":"橡木抽屉   ·   点击开合"}
 var bench
+var cup_shadow := Vector2.INF # Where the glass stood before a guest raised it.
 var art := {}
 var bounds := {}
 var centers := {}
@@ -125,7 +126,11 @@ func _draw() -> void:
 		var lift: float = lifts[id]
 		Shadow.paint(self,HOMES[id]-Vector2(0,3),Vector2(region.size.x*.88,15),lift)
 		draw_texture_rect(art[id],Rect2(centers[id]+region.position-Vector2(0,lift),region.size),false)
-	if bench.cup.visible:
+	if cup_shadow!=Vector2.INF:
+		var raised: Vector2 = bench.cup.to_global(Vector2(0,bench.cup.foot))
+		var height := 16.*smoothstep(0.,180.,cup_shadow.y-raised.y)
+		Shadow.paint(self,cup_shadow,Vector2(bench.cup.cup.base,14)*bench.cup.scale,height)
+	elif bench.cup.visible:
 		var foot: Vector2 = bench.cup.to_global(Vector2(0,164))
 		Shadow.paint(self,foot,Vector2(162,17),7. if bench.held=="cup" else 0.)
 
